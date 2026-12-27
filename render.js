@@ -2,7 +2,7 @@
 // Abre a mesma página de arte que o painel usa, então o resultado é idêntico. Nenhuma chave fica neste código:
 // a RENDER_KEY vem do cofre do GitHub (Secrets).
 import puppeteer from 'puppeteer-core';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,6 +23,50 @@ if (!chrome) { console.error('Chrome não encontrado.'); process.exit(1); }
 const navegador = await puppeteer.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required', '--disable-dev-shm-usage'] });
 const pagina = await navegador.newPage();
 await pagina.goto(`${SITE}/arte`, { waitUntil: 'networkidle0', timeout: 60000 });
+
+// Desenha cada quadro do vídeo do patrocinador e o ffmpeg junta com a locução e a música
+async function comercial(v, site) {
+  if (!(await pagina.evaluate(() => !!window.Comercial))) await pagina.addScriptTag({ url: `${SITE}/js/comercial.js?t=${Date.now()}` });
+  const job = { ...v.job, assinatura: `Anunciante do Portal Fatimense` };
+  const total = await pagina.evaluate(async (j) => {
+    window._p = await window.Comercial.preparar(j);
+    window._c = Object.assign(document.createElement('canvas'), { width: 1080, height: 1920 });
+    return window._p.total;
+  }, job);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'com-'));
+  const saida = path.join(dir, 'video.mp4'), capa = path.join(dir, 'capa.jpg');
+  const baixar = async (url, nome) => { const r = await fetch(url); if (!r.ok) throw new Error(`não baixou ${nome}`); const f = path.join(dir, nome); fs.writeFileSync(f, Buffer.from(await r.arrayBuffer())); return f; };
+  const voz = v.audio ? await baixar(`${SITE}${v.audio}`, 'voz.wav') : null;
+  let musica = null;
+  if (v.trilha) { const r = await chamar(`trilha?k=${encodeURIComponent(v.trilha)}`); musica = path.join(dir, 'musica'); fs.writeFileSync(musica, Buffer.from(await r.arrayBuffer())); }
+
+  const FPS = 30, quadros = Math.round(total * FPS), fim = (total - 1.5).toFixed(2);
+  const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(FPS), '-i', '-'];
+  const filtros = [];
+  let n = 1;
+  if (voz) { args.push('-i', voz); filtros.push(`[${n++}:a]adelay=500|500,aresample=44100,apad[voz]`); }
+  if (musica) { args.push('-stream_loop', '-1', '-i', musica); filtros.push(`[${n++}:a]aresample=44100,volume=${voz ? 0.16 : 0.85},afade=t=in:d=0.8,afade=t=out:st=${fim}:d=1.5[mus]`); }
+  if (!voz && !musica) { args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo'); }
+  const audio = voz && musica ? '[voz][mus]amix=inputs=2:duration=longest:normalize=0[a]' : voz ? '[voz]anull[a]' : musica ? '[mus]anull[a]' : `[1:a]anull[a]`;
+  args.push('-filter_complex', [...filtros, audio].join(';'), '-map', '0:v', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p', '-r', String(FPS), '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-t', String(total), saida);
+
+  const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
+  const acabou = new Promise((ok, no) => { ff.on('error', no); ff.on('close', (c) => (c === 0 ? ok() : no(new Error(`ffmpeg saiu com ${c}`)))); });
+  ff.stdin.on('error', () => { /* o motivo aparece em "acabou" */ });
+  for (let i = 0; i < quadros; i++) {
+    const b64 = await pagina.evaluate((t) => { window.Comercial.quadro(window._c.getContext('2d'), window._p, t); return window._c.toDataURL('image/jpeg', 0.9).slice(23); }, i / FPS);
+    if (!ff.stdin.write(Buffer.from(b64, 'base64'))) await new Promise((ok) => ff.stdin.once('drain', ok));
+  }
+  ff.stdin.end();
+  await acabou;
+  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-ss', '1.6', '-i', saida, '-frames:v', '1', '-q:v', '4', capa]);
+  const form = new FormData();
+  form.append('id', String(v.id)); form.append('versao', String(v.versao));
+  form.append('video', new Blob([fs.readFileSync(saida)], { type: 'video/mp4' }), 'video.mp4');
+  form.append('capa', new Blob([fs.readFileSync(capa)], { type: 'image/jpeg' }), 'capa.jpg');
+  await chamar('comercial-video', form);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 
 const limite = Date.now() + 9 * 60e3;
 let feitos = 0, falhas = 0;
@@ -65,7 +109,18 @@ try {
         console.log('Story animado criado:', a.title); feitos++;
       } catch (e) { console.error('Story falhou:', a.title, e.message); falhas++; }
     }
-    if (!(p.artes || []).length && !(s.artes || []).length) break;
+    // 3) vídeo de patrocinador, quadro a quadro (um por vez)
+    const c = await (await chamar('comercial-pendente')).json();
+    if (c.video) {
+      try { await comercial(c.video, c.site); console.log('Vídeo de patrocinador criado:', c.video.job.nome); feitos++; }
+      catch (e) {
+        console.error('Vídeo de patrocinador falhou:', c.video.job.nome, e.message); falhas++;
+        const form = new FormData();
+        form.append('id', String(c.video.id)); form.append('versao', String(c.video.versao)); form.append('erro', 'Não consegui gerar o vídeo. Tente de novo.');
+        await chamar('comercial-video', form);
+      }
+    }
+    if (!(p.artes || []).length && !(s.artes || []).length && !c.video) break;
   }
 } finally { await navegador.close(); }
 console.log(`Pronto: ${feitos} item(ns) gerado(s)${falhas ? `, ${falhas} falha(s)` : ''}.`);
