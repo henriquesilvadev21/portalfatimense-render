@@ -49,8 +49,10 @@ async function comercial(v, site) {
   if (voz) args.push('-i', voz);
   if (musica) args.push('-i', musica);
   if (!voz && !musica) args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
-  const som = voz && musica ? '[1:a]adelay=500|500,aresample=44100,apad[v];[2:a]aresample=44100,volume=0.28[m];[v][m]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[a]'
-    : voz ? '[1:a]adelay=500|500,aresample=44100,apad[a]' : '[1:a]aresample=44100[a]';
+  const tempo = Math.min(1.5, Math.max(1, +job.tempo || 1));
+  const fala = `[1:a]aresample=44100,atempo=${tempo},adelay=500:all=1,volume=1.3,alimiter=limit=0.95,apad`;
+  const som = voz && musica ? `${fala},asplit[v1][v2];[2:a]aresample=44100,volume=0.55,atrim=0:${total}[m];[m][v2]sidechaincompress=threshold=0.03:ratio=10:attack=15:release=400[baixa];[v1][baixa]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[a]`
+    : voz ? `${fala}[a]` : '[1:a]aresample=44100[a]';
   args.push('-filter_complex', som, '-map', '0:v', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p', '-r', String(FPS), '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-t', String(total), saida);
 
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
