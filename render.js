@@ -24,7 +24,7 @@ const navegador = await puppeteer.launch({ executablePath: chrome, headless: tru
 const pagina = await navegador.newPage();
 await pagina.goto(`${SITE}/arte`, { waitUntil: 'networkidle0', timeout: 60000 });
 
-// Desenha cada quadro do vídeo do patrocinador e o ffmpeg junta com a locução
+// Desenha cada quadro do vídeo do patrocinador e o ffmpeg junta com a locução e a trilha
 async function comercial(v, site) {
   if (!(await pagina.evaluate(() => !!window.Comercial))) await pagina.addScriptTag({ url: `${SITE}/js/comercial.js?t=${Date.now()}` });
   const job = { ...v.job, assinatura: `Anunciante do Portal Fatimense` };
@@ -40,9 +40,18 @@ async function comercial(v, site) {
 
   const FPS = 30, quadros = Math.round(total * FPS);
   const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(FPS), '-i', '-'];
-  // o som é só a locução; sem ela o vídeo sai mudo (o Instagram pede uma faixa de áudio)
-  if (voz) args.push('-i', voz); else args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
-  args.push('-map', '0:v', '-map', '1:a', ...(voz ? ['-af', 'adelay=500|500,apad'] : []), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p', '-r', String(FPS), '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-t', String(total), saida);
+  // trilha criada pelo próprio comercial.js (nada de música de terceiros), baixa por baixo da voz
+  let musica = null;
+  if (job.musica && job.musica !== 'nenhuma') {
+    const b64 = await pagina.evaluate(async (id, seg) => new Promise((ok) => { const f = new FileReader(); f.onload = () => ok(f.result.split(',')[1]); f.readAsDataURL(window.Comercial.trilhaWav(id, seg)); }), job.musica, total);
+    musica = path.join(dir, 'trilha.wav'); fs.writeFileSync(musica, Buffer.from(b64, 'base64'));
+  }
+  if (voz) args.push('-i', voz);
+  if (musica) args.push('-i', musica);
+  if (!voz && !musica) args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
+  const som = voz && musica ? '[1:a]adelay=500|500,aresample=44100,apad[v];[2:a]aresample=44100,volume=0.28[m];[v][m]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[a]'
+    : voz ? '[1:a]adelay=500|500,aresample=44100,apad[a]' : '[1:a]aresample=44100[a]';
+  args.push('-filter_complex', som, '-map', '0:v', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p', '-r', String(FPS), '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-t', String(total), saida);
 
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
   const acabou = new Promise((ok, no) => { ff.on('error', no); ff.on('close', (c) => (c === 0 ? ok() : no(new Error(`ffmpeg saiu com ${c}`)))); });
