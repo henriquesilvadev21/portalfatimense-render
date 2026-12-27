@@ -24,7 +24,7 @@ const navegador = await puppeteer.launch({ executablePath: chrome, headless: tru
 const pagina = await navegador.newPage();
 await pagina.goto(`${SITE}/arte`, { waitUntil: 'networkidle0', timeout: 60000 });
 
-// Desenha cada quadro do vídeo do patrocinador e o ffmpeg junta com a locução e a música
+// Desenha cada quadro do vídeo do patrocinador e o ffmpeg junta com a locução
 async function comercial(v, site) {
   if (!(await pagina.evaluate(() => !!window.Comercial))) await pagina.addScriptTag({ url: `${SITE}/js/comercial.js?t=${Date.now()}` });
   const job = { ...v.job, assinatura: `Anunciante do Portal Fatimense` };
@@ -37,18 +37,12 @@ async function comercial(v, site) {
   const saida = path.join(dir, 'video.mp4'), capa = path.join(dir, 'capa.jpg');
   const baixar = async (url, nome) => { const r = await fetch(url); if (!r.ok) throw new Error(`não baixou ${nome}`); const f = path.join(dir, nome); fs.writeFileSync(f, Buffer.from(await r.arrayBuffer())); return f; };
   const voz = v.audio ? await baixar(`${SITE}${v.audio}`, 'voz.wav') : null;
-  let musica = null;
-  if (v.trilha) { const r = await chamar(`trilha?k=${encodeURIComponent(v.trilha)}`); musica = path.join(dir, 'musica'); fs.writeFileSync(musica, Buffer.from(await r.arrayBuffer())); }
 
-  const FPS = 30, quadros = Math.round(total * FPS), fim = (total - 1.5).toFixed(2);
+  const FPS = 30, quadros = Math.round(total * FPS);
   const args = ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(FPS), '-i', '-'];
-  const filtros = [];
-  let n = 1;
-  if (voz) { args.push('-i', voz); filtros.push(`[${n++}:a]adelay=500|500,aresample=44100,apad[voz]`); }
-  if (musica) { args.push('-stream_loop', '-1', '-i', musica); filtros.push(`[${n++}:a]aresample=44100,volume=${voz ? 0.16 : 0.85},afade=t=in:d=0.8,afade=t=out:st=${fim}:d=1.5[mus]`); }
-  if (!voz && !musica) { args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo'); }
-  const audio = voz && musica ? '[voz][mus]amix=inputs=2:duration=longest:normalize=0[a]' : voz ? '[voz]anull[a]' : musica ? '[mus]anull[a]' : `[1:a]anull[a]`;
-  args.push('-filter_complex', [...filtros, audio].join(';'), '-map', '0:v', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p', '-r', String(FPS), '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-t', String(total), saida);
+  // o som é só a locução; sem ela o vídeo sai mudo (o Instagram pede uma faixa de áudio)
+  if (voz) args.push('-i', voz); else args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
+  args.push('-map', '0:v', '-map', '1:a', ...(voz ? ['-af', 'adelay=500|500,apad'] : []), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-maxrate', '6M', '-bufsize', '12M', '-pix_fmt', 'yuv420p', '-r', String(FPS), '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', '-t', String(total), saida);
 
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'inherit', 'inherit'] });
   const acabou = new Promise((ok, no) => { ff.on('error', no); ff.on('close', (c) => (c === 0 ? ok() : no(new Error(`ffmpeg saiu com ${c}`)))); });
